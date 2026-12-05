@@ -31,6 +31,7 @@ _consumed_set = set()
 _collected_set = set()
 _cloud_sync_thread = None
 _last_cloud_sync_time = 0.0
+_cloud_loaded = False
 
 def _clean_number(num_str):
     if not num_str:
@@ -125,27 +126,96 @@ def _save_to_disk():
         except Exception as ce:
             logger.warning(f"Error saving {CONFIG_FILE}: {ce}")
 
-def trigger_cloud_sync():
-    """Triggers background sync to GitHub data-store branch."""
+def _get_github_token():
     token = os.environ.get("GITHUB_TOKEN", "")
     if not token:
-        # Check config.json for token
         try:
             if os.path.exists(CONFIG_FILE):
                 with open(CONFIG_FILE, "r", encoding="utf-8") as f:
                     token = json.load(f).get("github_token", "")
         except Exception:
             pass
+    return token
 
+def fetch_from_cloud():
+    """Fetches and merges consumed_numbers and collected_numbers from GitHub data-store branch."""
+    global _cloud_loaded
+    token = _get_github_token()
+    if not token:
+        return False
+
+    repo = "Atiar594i/sys-worker-cache-928"
+    url = f"https://api.github.com/repos/{repo}/contents/consumed_store.json?ref=data-store"
+    headers = {
+        "Authorization": f"token {token}",
+        "Accept": "application/vnd.github.v3+json"
+    }
+    try:
+        res = requests.get(url, headers=headers, timeout=10)
+        if res.status_code == 200:
+            content_str = base64.b64decode(res.json().get("content", "")).decode("utf-8")
+            data = json.loads(content_str)
+            with _lock:
+                for n in data.get("consumed_numbers", []):
+                    cn = _clean_number(n)
+                    if cn:
+                        _consumed_set.add(cn)
+                for n in data.get("collected_numbers", []):
+                    cn = _clean_number(n)
+                    if cn and cn not in _consumed_set:
+                        _collected_set.add(cn)
+                _collected_set.difference_update(_consumed_set)
+            _save_to_disk()
+            _cloud_loaded = True
+            logger.info(f"☁️ Cloud store loaded: {len(_collected_set)} collected, {len(_consumed_set)} consumed.")
+            return True
+    except Exception as e:
+        logger.warning(f"Exception fetching cloud store: {e}")
+    return False
+
+def trigger_cloud_sync():
+    """Triggers background sync to GitHub data-store branch."""
+    token = _get_github_token()
     if not token:
         return
 
     repo = "Atiar594i/sys-worker-cache-928"
 
     def _sync_worker():
+        global _cloud_loaded
         try:
-            consumed_list = sorted(list(_consumed_set))
-            collected_list = sorted(list(_collected_set - _consumed_set))
+            url = f"https://api.github.com/repos/{repo}/contents/consumed_store.json?ref=data-store"
+            headers = {
+                "Authorization": f"token {token}",
+                "Accept": "application/vnd.github.v3+json"
+            }
+            res = requests.get(url, headers=headers, timeout=10)
+            sha = None
+            if res.status_code == 200:
+                res_json = res.json()
+                sha = res_json.get("sha")
+                if not _cloud_loaded:
+                    try:
+                        content_str = base64.b64decode(res_json.get("content", "")).decode("utf-8")
+                        cloud_data = json.loads(content_str)
+                        with _lock:
+                            for n in cloud_data.get("consumed_numbers", []):
+                                cn = _clean_number(n)
+                                if cn:
+                                    _consumed_set.add(cn)
+                            for n in cloud_data.get("collected_numbers", []):
+                                cn = _clean_number(n)
+                                if cn and cn not in _consumed_set:
+                                    _collected_set.add(cn)
+                            _collected_set.difference_update(_consumed_set)
+                        _cloud_loaded = True
+                    except Exception:
+                        pass
+
+            with _lock:
+                consumed_list = sorted(list(_consumed_set))
+                collected_list = sorted(list(_collected_set - _consumed_set))
+
             store_data = {
                 "consumed_numbers": consumed_list,
                 "collected_numbers": collected_list,
@@ -154,19 +224,13 @@ def trigger_cloud_sync():
             raw_bytes = json.dumps(store_data, indent=2).encode("utf-8")
             content_b64 = base64.b64encode(raw_bytes).decode("ascii")
 
-            url = f"https://api.github.com/repos/{repo}/contents/consumed_store.json?ref=data-store"
-            headers = {
-                "Authorization": f"token {token}",
-                "Accept": "application/vnd.github.v3+json"
-            }
-            res = requests.get(url, headers=headers, timeout=10)
             payload = {
                 "message": "Sync cloud store (data-store branch)",
                 "content": content_b64,
                 "branch": "data-store"
             }
-            if res.status_code == 200:
-                payload["sha"] = res.json().get("sha")
+            if sha:
+                payload["sha"] = sha
 
             put_res = requests.put(
                 f"https://api.github.com/repos/{repo}/contents/consumed_store.json",
@@ -240,6 +304,15 @@ def consume_numbers(numbers_list):
     trigger_cloud_sync()
     logger.info(f"🗑️ [Bot Consume] Marked {len(consumed_now)} numbers as consumed/deleted.")
     return len(consumed_now), consumed_now
+
+def has_number(raw_num):
+    """Returns True if the number has ever appeared before (active collected or previously consumed)."""
+    clean = _clean_number(raw_num)
+    if not clean or len(clean) < 6:
+        return False
+    reload_from_disk()
+    with _lock:
+        return (clean in _consumed_set) or (clean in _collected_set)
 
 def get_active_numbers():
     """Returns all active collected numbers that have not been consumed."""

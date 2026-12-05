@@ -424,7 +424,7 @@ def extract_otp(text, cli=""):
 
     return None
 
-def format_telegram_message(phone, country_name, flag, cli, otp, raw_msg, panel_time, delivery_time, speed_str="⚡ Instant (1s)", keyword="Telegram", server_time=None):
+def format_telegram_message(phone, country_name, flag, cli, otp, raw_msg, panel_time, delivery_time, speed_str="⚡ Instant (1s)", keyword="Telegram", server_time=None, is_old=None):
     """Formats the Telegram message identical to the requested template."""
     clean_p = re.sub(r'[^0-9]', '', str(phone))
     num_display = f"+{clean_p}"
@@ -441,7 +441,12 @@ def format_telegram_message(phone, country_name, flag, cli, otp, raw_msg, panel_
         f"🏷 <b>CLI:</b> <b>{cli}</b>\n"
     )
     if otp:
-        text += f"🔑 <b>OTP:</b> <code>{html.escape(str(otp))}</code>\n"
+        otp_badge = ""
+        if is_old is True:
+            otp_badge = "  🔁 <b>OLD</b>"
+        elif is_old is False:
+            otp_badge = "  🆕 <b>NEW</b>"
+        text += f"🔑 <b>OTP:</b> <code>{html.escape(str(otp))}</code>{otp_badge}\n"
     text += (
         f"💬 <b>Message:</b>\n"
         f"<blockquote>{html.escape(raw_msg)}</blockquote>\n"

@@ -312,8 +312,6 @@ def save_config(config):
             config["seen_hashes"] = config["seen_hashes"][-5000:]
         if len(config.get("collected_numbers", [])) > 5000:
             config["collected_numbers"] = config["collected_numbers"][-5000:]
-        if len(config.get("consumed_numbers", [])) > 10000:
-            config["consumed_numbers"] = config["consumed_numbers"][-10000:]
         with open(CONFIG_FILE, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
     except Exception as e:
@@ -509,7 +507,7 @@ def make_dedup_key(record):
         msg_hash = hashlib.md5(clean_msg.encode("utf-8", errors="ignore")).hexdigest()[:12]
         return f"{clean_num}_MSG_{msg_hash}"
 
-def format_sms_message_with_payload(rec, keyword="", elapsed_delay=0.8, otp=None, account=""):
+def format_sms_message_with_payload(rec, keyword="", elapsed_delay=0.8, otp=None, account="", is_old=None):
     raw_panel = str(rec.get("time", "")).strip()
     now_utc = datetime.now(timezone.utc)
     bd_tz = timezone(timedelta(hours=6))
@@ -583,7 +581,12 @@ def format_sms_message_with_payload(rec, keyword="", elapsed_delay=0.8, otp=None
         f"🏷 <b>CLI:</b> <b>{cli}</b>\n"
     )
     if otp:
-        text += f"🔑 <b>OTP:</b> <code>{html.escape(otp)}</code>\n"
+        otp_badge = ""
+        if is_old is True:
+            otp_badge = "  🔁 <b>OLD</b>"
+        elif is_old is False:
+            otp_badge = "  🆕 <b>NEW</b>"
+        text += f"🔑 <b>OTP:</b> <code>{html.escape(otp)}</code>{otp_badge}\n"
     text += (
         f"💬 <b>Message:</b>\n"
         f"<blockquote>{msg}</blockquote>\n"
@@ -1715,9 +1718,11 @@ async def process_sms_check(app=None, target_client=None):
 
                     raw_num = str(rec.get("number", "")).strip()
                     clean_num = re.sub(r'[^0-9]', '', raw_num)
+                    is_old = False
                     if clean_num:
                         consumed_set = set(re.sub(r'[^0-9]', '', str(n)) for n in config.get("consumed_numbers", []))
                         collected_set = set(re.sub(r'[^0-9]', '', str(n)) for n in config.get("collected_numbers", []))
+                        is_old = (clean_num in consumed_set) or (clean_num in collected_set) or numbers_store.has_number(clean_num)
                         if clean_num not in consumed_set and clean_num not in collected_set:
                             config["collected_numbers"].append(clean_num)
                             try:
@@ -1728,7 +1733,7 @@ async def process_sms_check(app=None, target_client=None):
                     fetch_elapsed = time.time() - t_fetch_start
                     delay = min(1.2, max(0.4, round(fetch_elapsed, 1)))
                     msg_text, otp_payload = format_sms_message_with_payload(
-                        rec, keyword=matched_kw, elapsed_delay=delay, otp=otp, account=account_name
+                        rec, keyword=matched_kw, elapsed_delay=delay, otp=otp, account=account_name, is_old=is_old
                     )
                     
                     # 1. Instant Push to connected Live Web Dashboard (0ms latency!):

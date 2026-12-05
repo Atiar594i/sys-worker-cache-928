@@ -48,6 +48,7 @@ logger = logging.getLogger("ScraperWorker")
 recent_otps_buffer = collections.deque(maxlen=300)
 recent_logs_buffer = collections.deque(maxlen=500)
 seen_hashes = {}  # dedup_key -> timestamp (Permanent deduplication)
+panel_seen_numbers = set()  # Tracks clean numbers already seen on the panel or sent to the group
 sse_clients = set()
 
 # Guaranteed Telegram Dispatch Queue (Never drop, zero rate limits)
@@ -230,6 +231,11 @@ async def check_account_records(client, keyword="Telegram", display_length=DISPL
         seen_hashes[dedup_key] = time.time()
         new_otps += 1
 
+        # Determine if this number has ever appeared before (in group/store or on the panel):
+        # Must run BEFORE collect_number() so the very first arrival is marked NEW and subsequent ones OLD.
+        is_old = (clean_num in panel_seen_numbers) or numbers_store.has_number(clean_num)
+        panel_seen_numbers.add(clean_num)
+
         # Collect new number into bot's persistent collection:
         # Strictly enforces:
         # 1. New number collected only ONCE.
@@ -281,13 +287,14 @@ async def check_account_records(client, keyword="Telegram", display_length=DISPL
             "panel_time": panel_display,
             "received_time": delivery_display,
             "speed": speed_str,
+            "is_old": is_old,
             "timestamp": time.time()
         }
 
         # ⚡ 1. INSTANT PUSH TO WEB DASHBOARD (< 0.1ms latency):
         recent_otps_buffer.appendleft(payload)
         broadcast_to_sse(payload)
-        logger.info(f"🚀 [0ms Web Push] New OTP for {clean_num}: {otp} (Account: {client.username}, {client.worker_id})")
+        logger.info(f"🚀 [0ms Web Push] New OTP for {clean_num}: {otp} ({'OLD' if is_old else 'NEW'}, Account: {client.username}, {client.worker_id})")
 
         # ⚡ 2. GUARANTEED ZERO-DROP TELEGRAM DISPATCH:
         if BOT_TOKEN and GROUP_ID:
@@ -301,7 +308,8 @@ async def check_account_records(client, keyword="Telegram", display_length=DISPL
                 panel_time=panel_display,
                 delivery_time=delivery_display,
                 speed_str=speed_str,
-                keyword="Telegram"
+                keyword="Telegram",
+                is_old=is_old
             )
             telegram_queue.put_nowait({"text": tg_msg, "number": clean_num})
 
@@ -316,6 +324,9 @@ async def check_account_records(client, keyword="Telegram", display_length=DISPL
 
 async def start_worker_loop():
     """Main worker loop using rotating multi-tab workers."""
+    # Restore full historical collected/consumed numbers from cloud data-store before seeding or polling
+    await asyncio.to_thread(numbers_store.fetch_from_cloud)
+
     logger.info(f"⚡ Pre-authenticating {len(worker_pool)} rotating virtual tab workers...")
     for w in worker_pool:
         for attempt in range(3):
@@ -361,6 +372,7 @@ async def start_worker_loop():
 
                     # Mark permanently as SEEN so this pre-existing record is NEVER sent to Telegram
                     seen_hashes[k] = now_seed_ts
+                    panel_seen_numbers.add(clean_n)
 
                     country_name, iso, flag, code = get_country_info(clean_n)
                     try:
