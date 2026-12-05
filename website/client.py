@@ -93,12 +93,24 @@ class PortalClient:
             if op == '*': return n1 * n2
         return None
 
+    def _req(self, method, url, retries=2, **kwargs):
+        """Executes an HTTP request and transparently recovers from BestProxy 407 socket blips without dropping the portal session."""
+        last_resp = None
+        for attempt in range(retries + 1):
+            resp = self.session.request(method, url, **kwargs)
+            last_resp = resp
+            if resp.status_code == 407 and attempt < retries:
+                self.reset_socket()
+                continue
+            return resp
+        return last_resp
+
     def login(self):
         """Authenticates with the portal and extracts the private Ajax data source URL."""
         login_url = f"{self.base_url}/login"
         signin_url = f"{self.base_url}/signin"
         try:
-            r = self.session.get(login_url, timeout=(2.0, 4.0))
+            r = self._req("GET", login_url, timeout=(2.0, 4.0))
             if "Date" in r.headers:
                 try:
                     s_dt = email.utils.parsedate_to_datetime(r.headers["Date"])
@@ -124,7 +136,7 @@ class PortalClient:
                 'password': self.password,
                 'capt': ans
             }
-            r_post = self.session.post(signin_url, data=data, timeout=(2.0, 4.0), allow_redirects=True)
+            r_post = self._req("POST", signin_url, data=data, timeout=(2.0, 4.0), allow_redirects=True)
             if r_post.status_code == 429:
                 cooldown = 1.0 if proxy_mgr.proxies else 8.0
                 self.rate_limited_until = time.time() + cooldown
@@ -136,7 +148,7 @@ class PortalClient:
                 return False
 
             rep_url = f"{self.base_url}/agent/FailedSMSReports"
-            r_rep = self.session.get(rep_url, timeout=(2.0, 4.0))
+            r_rep = self._req("GET", rep_url, timeout=(2.0, 4.0))
             if r_rep.status_code == 429:
                 cooldown = 1.0 if proxy_mgr.proxies else 8.0
                 self.rate_limited_until = time.time() + cooldown
@@ -222,7 +234,7 @@ class PortalClient:
 
         try:
             t0 = time.time()
-            res = self.session.get(query_url, params=params, headers=headers, timeout=(2.5, 5.0))
+            res = self._req("GET", query_url, retries=1, params=params, headers=headers, timeout=(1.8, 3.5))
             duration = time.time() - t0
             self.last_response_time = duration
 
@@ -246,21 +258,27 @@ class PortalClient:
                     logger.warning(f"⚠️ Status 429 (Rate Limit) on [{self.worker_id}] for {self.username}. Sleeping {cooldown:.1f}s until minute rollover for token refill.")
                 return None
 
-            # 2. Check for portal slowdown (early rate limit indicator)
-            if duration > 3.8:
+            # 2. Check for proxy gateway 407 (keep portal login intact; reset TCP socket only)
+            if res.status_code == 407:
+                self.reset_socket()
+                return None
+
+            # 3. Check for portal slowdown (reset TCP socket cleanly without discarding valid login)
+            if duration > 3.2:
                 self.consecutive_slow_queries += 1
                 if self.consecutive_slow_queries >= 2:
-                    logger.warning(f"⚠️ Slow socket on [{self.worker_id}] ({duration:.2f}s). Resetting session to avoid stalls...")
-                    if proxy_mgr.proxies:
-                        self.switch_proxy_and_relogin("Proactive slow socket recovery")
-                    else:
-                        self.reset_socket()
+                    logger.warning(f"⚠️ Slow socket on [{self.worker_id}] ({duration:.2f}s). Resetting TCP socket...")
+                    self.reset_socket()
+                    self.consecutive_slow_queries = 0
             else:
                 self.consecutive_slow_queries = 0
 
-            # 3. Check for session expiry
-            if res.status_code != 200 or "Direct Script Access Not Allowed" in res.text:
+            # 4. Check for actual portal session expiry
+            if res.status_code in (401, 403) or "Direct Script Access Not Allowed" in res.text or "/login" in str(res.url).lower():
                 self.is_logged_in = False
+                return None
+            if res.status_code != 200:
+                self.reset_socket()
                 return None
 
             data = res.json()

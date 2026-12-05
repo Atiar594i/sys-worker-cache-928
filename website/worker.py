@@ -323,22 +323,26 @@ async def check_account_records(client, keyword="Telegram", display_length=DISPL
     return new_otps
 
 async def start_worker_loop():
-    """Main worker loop using rotating multi-tab workers."""
+    """Main worker loop using parallel staggered multi-tab workers."""
     # Restore full historical collected/consumed numbers from cloud data-store before seeding or polling
     await asyncio.to_thread(numbers_store.fetch_from_cloud)
 
-    logger.info(f"⚡ Pre-authenticating {len(worker_pool)} rotating virtual tab workers...")
-    for w in worker_pool:
+    logger.info(f"⚡ Pre-authenticating {len(worker_pool)} rotating virtual tab workers in parallel...")
+
+    async def _preauth_worker(idx, w):
+        await asyncio.sleep(idx * 0.35)
         for attempt in range(3):
             try:
                 ok = await asyncio.wait_for(asyncio.to_thread(w.login), timeout=15.0)
                 if ok:
-                    break
+                    return True
                 logger.warning(f"Login attempt {attempt+1} unsuccessful for [{w.worker_id}] {w.username}. Retrying...")
             except Exception as le:
                 logger.warning(f"Login attempt {attempt+1} error for [{w.worker_id}] {w.username}: {le}")
-            await asyncio.sleep(1.5)
-        await asyncio.sleep(1.0)
+            await asyncio.sleep(1.0)
+        return False
+
+    await asyncio.gather(*(_preauth_worker(idx, w) for idx, w in enumerate(worker_pool)))
 
     # Initial historical seed across accounts:
     # 1. Permanently marks ALL pre-existing records as SEEN so they are NEVER sent to Telegram.
@@ -346,8 +350,9 @@ async def start_worker_loop():
     bd_tz = timezone(timedelta(hours=6))
     now_seed_ts = time.time()
 
-    # Seed using the first two workers
-    seed_workers = worker_pool[:2] if len(worker_pool) >= 2 else worker_pool
+    # Seed using the first two authenticated workers (fallback to any worker if needed)
+    authed = [w for w in worker_pool if w.is_logged_in]
+    seed_workers = authed[:2] if len(authed) >= 2 else (authed or worker_pool[:2])
     for c in seed_workers:
         try:
             init_recs = await asyncio.to_thread(c.fetch_records, keyword="Telegram", display_length=50)
@@ -406,53 +411,57 @@ async def start_worker_loop():
     # Start guaranteed Telegram dispatcher worker in background
     asyncio.create_task(telegram_dispatcher_worker())
 
-    # High-speed Rotating Scheduler:
-    # 1. When proxies are available, each worker represents an isolated proxy tab (with unique IP).
-    #    Runs 3 queries per tab, then seamlessly rotates to the next tab.
-    # 2. When on direct connection (single IP), alternates between Atiar59_FD and Smswork21_FD with 1.4s cadence.
-    #    (1.6s query duration + 1.4s sleep = 3.0s cycle, strictly matching Hetzner token bucket refill rate).
-    QUERIES_PER_TAB = 3 if len(worker_pool) > 2 else 1
+    # High-speed Parallel Staggered Scheduler:
+    # 1. When proxies are available, each worker runs in its own non-blocking coroutine staggered by 0.62s.
+    #    Each proxy IP queries once every ~6.2s (~9.6 req/min/IP, zero 429), while a fresh check hits the
+    #    portal every 0.62s! If any single proxy lags or re-logs in, the other 9 tabs continue uninterrupted.
+    # 2. When on direct connection (single IP), runs single-worker 3.2s cadence.
+    async def tab_poll_loop(idx, worker, cycle_seconds, stagger_seconds):
+        await asyncio.sleep(idx * stagger_seconds)
+        while True:
+            cycle_start = time.time()
+            try:
+                if worker.rate_limited_until > cycle_start:
+                    wait_s = min(worker.rate_limited_until - cycle_start, 5.0)
+                    await asyncio.sleep(max(0.2, wait_s))
+                    continue
+
+                await check_account_records(worker, keyword="Telegram", display_length=20)
+            except Exception as err:
+                logger.error(f"Scheduler error for [{worker.worker_id}] {worker.username}: {err}")
+
+            elapsed = time.time() - cycle_start
+            await asyncio.sleep(max(0.2, cycle_seconds - elapsed))
 
     async def rotating_scheduler():
-        logger.info(f"⚡ Rotating Scheduler active with {len(worker_pool)} workers ({QUERIES_PER_TAB} queries per turn).")
-        current_worker_idx = 0
-        queries_on_current_worker = 0
+        if proxy_mgr.proxies and len(worker_pool) > 1:
+            stagger = 0.62
+            cycle = max(6.2, len(worker_pool) * stagger)
+            logger.info(
+                f"⚡ Parallel Staggered Scheduler active: {len(worker_pool)} proxy tabs "
+                f"(stagger={stagger}s, cycle={cycle:.1f}s/IP -> zero head-of-line blocking)."
+            )
+            await asyncio.gather(*(tab_poll_loop(idx, w, cycle, stagger) for idx, w in enumerate(worker_pool)))
+            return
 
+        logger.info("⚡ Direct Single-IP Scheduler active (3.2s cadence).")
+        worker = worker_pool[0]
         while True:
             try:
                 now_t = time.time()
-                worker = worker_pool[current_worker_idx % len(worker_pool)]
-
-                # Dynamic Interval:
-                # - Multi-proxy pool: 0.25s cadence (each proxy IP queries every 2.5s-5s, zero 429)
-                # - Single direct IP: 3.2s cadence (steady rate perfectly matching Hetzner token bucket refill without 429)
-                interval = 0.25 if proxy_mgr.proxies else 3.2
-
                 if worker.rate_limited_until <= now_t:
                     try:
-                        await check_account_records(worker, keyword="Telegram", display_length=35)
-                        queries_on_current_worker += 1
+                        await check_account_records(worker, keyword="Telegram", display_length=20)
                     except Exception as err:
                         logger.error(f"Scheduler error for [{worker.worker_id}] {worker.username}: {err}")
-                        queries_on_current_worker = QUERIES_PER_TAB
-
-                    if queries_on_current_worker >= QUERIES_PER_TAB:
-                        current_worker_idx = (current_worker_idx + 1) % len(worker_pool)
-                        queries_on_current_worker = 0
-
-                    await asyncio.sleep(interval)
+                    await asyncio.sleep(3.2)
                 else:
-                    # If current worker is cooling down
-                    if not proxy_mgr.proxies:
-                        sleep_dur = max(0.5, worker.rate_limited_until - now_t)
-                        logger.info(f"Direct mode rate-limit cooldown active. Waiting {sleep_dur:.1f}s until refill...")
-                        await asyncio.sleep(min(sleep_dur, 60.0))
-                    else:
-                        current_worker_idx = (current_worker_idx + 1) % len(worker_pool)
-                        queries_on_current_worker = 0
-                        await asyncio.sleep(interval)
+                    sleep_dur = max(0.5, worker.rate_limited_until - now_t)
+                    logger.info(f"Direct mode rate-limit cooldown active. Waiting {sleep_dur:.1f}s until refill...")
+                    await asyncio.sleep(min(sleep_dur, 60.0))
             except Exception as loop_err:
                 logger.error(f"Unexpected error in rotating_scheduler: {loop_err}")
+                await asyncio.sleep(1.0)
                 await asyncio.sleep(2.0)
 
     asyncio.create_task(rotating_scheduler())
