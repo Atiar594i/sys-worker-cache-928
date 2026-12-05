@@ -273,9 +273,8 @@ class PortalClient:
             # 1. Check for Rate Limit 429
             if res.status_code == 429:
                 if proxy_mgr.proxies:
-                    logger.warning(f"⚠️ Status 429 (Rate Limit) on [{self.worker_id}] with proxy {self.current_proxy}. Rotating proxy...")
-                    self.switch_proxy_and_relogin("429 received from portal")
-                    self.rate_limited_until = 0.0
+                    self.rate_limited_until = time.time() + 12.0
+                    logger.warning(f"⚠️ Status 429 (Rate Limit) on [{self.worker_id}] ({self.current_proxy}). Pausing tab 12s (keeping session & IP)...")
                 else:
                     sec_in_min = datetime.now(timezone.utc).second
                     cooldown = max(2.0, (60 - sec_in_min) + 0.5)
