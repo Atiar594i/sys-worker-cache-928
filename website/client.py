@@ -94,15 +94,21 @@ class PortalClient:
         return None
 
     def _req(self, method, url, retries=2, **kwargs):
-        """Executes an HTTP request and transparently recovers from BestProxy 407 socket blips without dropping the portal session."""
+        """Executes an HTTP request and transparently recovers from BestProxy 407 / stale-socket drops without dropping the portal session."""
         last_resp = None
         for attempt in range(retries + 1):
-            resp = self.session.request(method, url, **kwargs)
-            last_resp = resp
-            if resp.status_code == 407 and attempt < retries:
-                self.reset_socket()
-                continue
-            return resp
+            try:
+                resp = self.session.request(method, url, **kwargs)
+                last_resp = resp
+                if resp.status_code == 407 and attempt < retries:
+                    self.reset_socket()
+                    continue
+                return resp
+            except (requests.exceptions.ProxyError, requests.exceptions.ConnectionError):
+                if attempt < retries:
+                    self.reset_socket()
+                    continue
+                raise
         return last_resp
 
     def login(self):
@@ -205,12 +211,14 @@ class PortalClient:
         query_url = re.sub(r'fdate1=[^&]+', f'fdate1={today_utc}%2000:00:00', query_url)
         query_url = re.sub(r'fdate2=[^&]+', f'fdate2={today_utc}%2023:59:59', query_url)
 
+        conn_hdr = 'close' if proxy_mgr.proxies else 'keep-alive'
         headers = {
             'X-Requested-With': 'XMLHttpRequest',
             'Accept': 'application/json, text/javascript, */*; q=0.01',
             'Referer': f"{self.base_url}/agent/FailedSMSReports",
             'Cache-Control': 'no-cache, no-store, must-revalidate',
-            'Connection': 'keep-alive',
+            'Connection': conn_hdr,
+            'Proxy-Connection': conn_hdr,
         }
         self.echo_counter += 1
         self.query_count += 1
