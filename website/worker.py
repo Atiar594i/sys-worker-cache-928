@@ -426,7 +426,7 @@ async def start_worker_loop():
                     await asyncio.sleep(max(0.2, wait_s))
                     continue
 
-                await check_account_records(worker, keyword="Telegram", display_length=20)
+                await check_account_records(worker, keyword="Telegram", display_length=25)
             except Exception as err:
                 logger.error(f"Scheduler error for [{worker.worker_id}] {worker.username}: {err}")
 
@@ -435,8 +435,8 @@ async def start_worker_loop():
 
     async def rotating_scheduler():
         if proxy_mgr.proxies and len(worker_pool) > 1:
-            stagger = 0.62
-            cycle = max(6.2, len(worker_pool) * stagger)
+            stagger = 0.45
+            cycle = max(4.5, len(worker_pool) * stagger)
             logger.info(
                 f"⚡ Parallel Staggered Scheduler active: {len(worker_pool)} proxy tabs "
                 f"(stagger={stagger}s, cycle={cycle:.1f}s/IP -> zero head-of-line blocking)."
@@ -451,7 +451,7 @@ async def start_worker_loop():
                 now_t = time.time()
                 if worker.rate_limited_until <= now_t:
                     try:
-                        await check_account_records(worker, keyword="Telegram", display_length=20)
+                        await check_account_records(worker, keyword="Telegram", display_length=25)
                     except Exception as err:
                         logger.error(f"Scheduler error for [{worker.worker_id}] {worker.username}: {err}")
                     await asyncio.sleep(3.2)

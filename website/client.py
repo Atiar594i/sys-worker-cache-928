@@ -116,7 +116,7 @@ class PortalClient:
         login_url = f"{self.base_url}/login"
         signin_url = f"{self.base_url}/signin"
         try:
-            r = self._req("GET", login_url, timeout=(2.0, 4.0))
+            r = self._req("GET", login_url, timeout=(3.5, 9.0))
             if "Date" in r.headers:
                 try:
                     s_dt = email.utils.parsedate_to_datetime(r.headers["Date"])
@@ -142,7 +142,7 @@ class PortalClient:
                 'password': self.password,
                 'capt': ans
             }
-            r_post = self._req("POST", signin_url, data=data, timeout=(2.0, 4.0), allow_redirects=True)
+            r_post = self._req("POST", signin_url, data=data, timeout=(3.5, 9.0), allow_redirects=True)
             if r_post.status_code == 429:
                 cooldown = 1.0 if proxy_mgr.proxies else 8.0
                 self.rate_limited_until = time.time() + cooldown
@@ -154,7 +154,7 @@ class PortalClient:
                 return False
 
             rep_url = f"{self.base_url}/agent/FailedSMSReports"
-            r_rep = self._req("GET", rep_url, timeout=(2.0, 4.0))
+            r_rep = self._req("GET", rep_url, timeout=(3.5, 9.0))
             if r_rep.status_code == 429:
                 cooldown = 1.0 if proxy_mgr.proxies else 8.0
                 self.rate_limited_until = time.time() + cooldown
@@ -223,10 +223,13 @@ class PortalClient:
         self.echo_counter += 1
         self.query_count += 1
 
+        last_ok = getattr(PortalClient, "_global_last_ok_ts", 0.0)
+        effective_dl = max(display_length, 100) if (last_ok > 0 and (now - last_ok) > 12.0) else display_length
+
         params = {
             'sEcho': str(self.echo_counter),
             'iDisplayStart': '0',
-            'iDisplayLength': str(display_length),
+            'iDisplayLength': str(effective_dl),
             'iSortingCols': '1',
             'iSortCol_0': '0',
             'sSortDir_0': 'desc',
@@ -242,7 +245,7 @@ class PortalClient:
 
         try:
             t0 = time.time()
-            res = self._req("GET", query_url, retries=1, params=params, headers=headers, timeout=(1.8, 3.5))
+            res = self._req("GET", query_url, retries=1, params=params, headers=headers, timeout=(3.0, 10.0))
             duration = time.time() - t0
             self.last_response_time = duration
 
@@ -272,9 +275,9 @@ class PortalClient:
                 return None
 
             # 3. Check for portal slowdown (reset TCP socket cleanly without discarding valid login)
-            if duration > 3.2:
+            if duration > 7.5:
                 self.consecutive_slow_queries += 1
-                if self.consecutive_slow_queries >= 2:
+                if self.consecutive_slow_queries >= 3:
                     logger.warning(f"⚠️ Slow socket on [{self.worker_id}] ({duration:.2f}s). Resetting TCP socket...")
                     self.reset_socket()
                     self.consecutive_slow_queries = 0
@@ -290,6 +293,8 @@ class PortalClient:
                 return None
 
             data = res.json()
+            PortalClient._global_last_ok_ts = time.time()
+            self._consecutive_errors = 0
             raw_rows = data.get('aaData', [])
             records = []
             for row in raw_rows:
@@ -308,8 +313,13 @@ class PortalClient:
                 })
             return records
         except (requests.exceptions.Timeout, requests.exceptions.RequestException) as re_err:
+            self._consecutive_errors = getattr(self, "_consecutive_errors", 0) + 1
             logger.warning(f"⚠️ Query timeout/network error on [{self.worker_id}] for {self.username} ({re_err}). Resetting socket...")
-            self.reset_socket()
+            if self._consecutive_errors >= 5 and proxy_mgr.proxies:
+                self._consecutive_errors = 0
+                self.switch_proxy_and_relogin("Repeated query timeouts")
+            else:
+                self.reset_socket()
             return None
         except Exception as e:
             logger.warning(f"Fetch error on [{self.worker_id}] for {self.username}: {e}")
