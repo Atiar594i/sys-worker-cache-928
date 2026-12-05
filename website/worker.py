@@ -435,8 +435,8 @@ async def start_worker_loop():
 
     async def rotating_scheduler():
         if proxy_mgr.proxies and len(worker_pool) > 1:
-            stagger = 0.45
-            cycle = max(4.5, len(worker_pool) * stagger)
+            stagger = 0.25
+            cycle = max(2.5, len(worker_pool) * stagger)
             logger.info(
                 f"⚡ Parallel Staggered Scheduler active: {len(worker_pool)} proxy tabs "
                 f"(stagger={stagger}s, cycle={cycle:.1f}s/IP -> zero head-of-line blocking)."

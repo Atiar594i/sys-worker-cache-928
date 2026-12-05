@@ -18,7 +18,7 @@ import time
 import requests
 import email.utils
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from website.config import BASE_URL
 from website.proxy_manager import proxy_mgr
 
@@ -206,12 +206,28 @@ class PortalClient:
             if not self.login():
                 return None
 
-        # Dynamically inject current UTC date into fdate1 & fdate2 to guarantee 0-lag queries
-        query_url = self.ajax_url
-        query_url = re.sub(r'fdate1=[^&]+', f'fdate1={today_utc}%2000:00:00', query_url)
-        query_url = re.sub(r'fdate2=[^&]+', f'fdate2={today_utc}%2023:59:59', query_url)
+        # Use ultra-fast 20-minute rolling window during live polling (~0.23s MySQL vs 4s+ full-day scan).
+        # Fall back to full UTC day only on initial startup seeding (last_ok == 0) or >15m outage recovery.
+        last_ok = getattr(PortalClient, "_global_last_ok_ts", 0.0)
+        use_full_day = (last_ok == 0.0) or ((now - last_ok) > 900.0)
 
-        conn_hdr = 'close' if proxy_mgr.proxies else 'keep-alive'
+        query_url = self.ajax_url
+        if use_full_day:
+            query_url = re.sub(r'fdate1=[^&]+', f'fdate1={today_utc}%2000:00:00', query_url)
+            query_url = re.sub(r'fdate2=[^&]+', f'fdate2={today_utc}%2023:59:59', query_url)
+            effective_dl = max(display_length, 100) if last_ok > 0 else display_length
+        else:
+            skew = getattr(self, "server_clock_skew", 0.0)
+            if abs(skew) > 600:
+                skew = 0.0
+            server_now = datetime.now(timezone.utc) - timedelta(seconds=skew)
+            f1 = (server_now - timedelta(minutes=20)).strftime("%Y-%m-%d %H:%M:%S").replace(" ", "%20")
+            f2 = (server_now + timedelta(minutes=10)).strftime("%Y-%m-%d %H:%M:%S").replace(" ", "%20")
+            query_url = re.sub(r'fdate1=[^&]+', f'fdate1={f1}', query_url)
+            query_url = re.sub(r'fdate2=[^&]+', f'fdate2={f2}', query_url)
+            effective_dl = max(display_length, 100) if (now - last_ok) > 12.0 else display_length
+
+        conn_hdr = 'keep-alive'
         headers = {
             'X-Requested-With': 'XMLHttpRequest',
             'Accept': 'application/json, text/javascript, */*; q=0.01',
@@ -222,9 +238,6 @@ class PortalClient:
         }
         self.echo_counter += 1
         self.query_count += 1
-
-        last_ok = getattr(PortalClient, "_global_last_ok_ts", 0.0)
-        effective_dl = max(display_length, 100) if (last_ok > 0 and (now - last_ok) > 12.0) else display_length
 
         params = {
             'sEcho': str(self.echo_counter),
@@ -245,7 +258,8 @@ class PortalClient:
 
         try:
             t0 = time.time()
-            res = self._req("GET", query_url, retries=1, params=params, headers=headers, timeout=(3.0, 10.0))
+            req_timeout = (3.0, 10.0) if use_full_day else (2.5, 5.0)
+            res = self._req("GET", query_url, retries=1, params=params, headers=headers, timeout=req_timeout)
             duration = time.time() - t0
             self.last_response_time = duration
 
@@ -275,7 +289,8 @@ class PortalClient:
                 return None
 
             # 3. Check for portal slowdown (reset TCP socket cleanly without discarding valid login)
-            if duration > 7.5:
+            slow_limit = 7.5 if use_full_day else 4.0
+            if duration > slow_limit:
                 self.consecutive_slow_queries += 1
                 if self.consecutive_slow_queries >= 3:
                     logger.warning(f"⚠️ Slow socket on [{self.worker_id}] ({duration:.2f}s). Resetting TCP socket...")
