@@ -25,11 +25,12 @@ from website.proxy_manager import proxy_mgr
 logger = logging.getLogger("PortalClient")
 
 class PortalClient:
-    def __init__(self, username, password, base_url=BASE_URL, worker_id="Tab-1", proxy=None):
+    def __init__(self, username, password, base_url=BASE_URL, worker_id="Tab-1", proxy=None, use_proxy=True):
         self.username = username
         self.password = password
         self.base_url = base_url.rstrip("/")
         self.worker_id = worker_id
+        self.use_proxy = use_proxy
         self.is_logged_in = False
         self.ajax_url = None
         self.echo_counter = 0
@@ -38,7 +39,7 @@ class PortalClient:
         self.rate_limited_until = 0.0
         self.server_clock_skew = 49.5
         self.consecutive_slow_queries = 0
-        self.current_proxy = proxy or proxy_mgr.get_next_proxy()
+        self.current_proxy = (proxy or proxy_mgr.get_next_proxy()) if use_proxy else None
         self.session = None
         self.login_time = 0.0
         self.logged_in_date = ""
@@ -71,12 +72,18 @@ class PortalClient:
         self.is_logged_in = False
         self.ajax_url = None
 
-    def switch_proxy_and_relogin(self, reason="Rate-limit detected"):
-        """Rotates proxy when rate-limiting is suspected or reported."""
+    def switch_proxy_and_relogin(self, reason="Rate-limit detected", mark_bad=False):
+        """Rotates proxy when rate-limiting or failure is detected (never attaches a proxy to Direct anchor)."""
         old_proxy = self.current_proxy
-        if old_proxy:
-            proxy_mgr.report_rate_limit(old_proxy)
-        self.current_proxy = proxy_mgr.get_next_proxy()
+        if not old_proxy:
+            return False
+        new_proxy = proxy_mgr.get_replacement_proxy(bad_proxy=old_proxy, mark_bad=mark_bad)
+        if not new_proxy:
+            self.rate_limited_until = time.time() + 15.0
+            self.is_logged_in = False
+            logger.warning(f"⏸️ [{self.worker_id}] No healthy backup proxy right now ({reason}); pausing tab 15s for replenish.")
+            return False
+        self.current_proxy = new_proxy
         logger.info(f"🔄 [{self.worker_id}] Account {self.username}: {reason}. Switching from {old_proxy} to {self.current_proxy}")
         self._init_session()
         self.is_logged_in = False
@@ -111,8 +118,29 @@ class PortalClient:
                 raise
         return last_resp
 
+    def _maybe_swap_broken_login_proxy(self, reason):
+        """If a proxy fails login (broken/cookie-stripping), swap immediately to a fresh verified backup."""
+        if not self.use_proxy or not self.current_proxy:
+            return False
+        old_proxy = self.current_proxy
+        new_proxy = proxy_mgr.get_replacement_proxy(bad_proxy=old_proxy, mark_bad=True)
+        if new_proxy and new_proxy != old_proxy:
+            logger.info(f"🔄 [{self.worker_id}] Swapped login-failing proxy {old_proxy} -> {new_proxy} ({reason})")
+            self.current_proxy = new_proxy
+            self._init_session()
+            return True
+        return False
+
     def login(self):
         """Authenticates with the portal and extracts the private Ajax data source URL."""
+        if self.use_proxy and not self.current_proxy:
+            repl = proxy_mgr.get_replacement_proxy(mark_bad=False)
+            if not repl:
+                self.rate_limited_until = time.time() + 15.0
+                return False
+            self.current_proxy = repl
+            self._init_session()
+
         login_url = f"{self.base_url}/login"
         signin_url = f"{self.base_url}/signin"
         try:
@@ -124,17 +152,19 @@ class PortalClient:
                 except Exception:
                     pass
             if r.status_code == 429:
-                cooldown = 1.0 if proxy_mgr.proxies else 8.0
+                cooldown = 2.0 if self.current_proxy else 8.0
                 self.rate_limited_until = time.time() + cooldown
-                if proxy_mgr.proxies:
-                    self.switch_proxy_and_relogin("429 on login")
+                if self.current_proxy:
+                    self.switch_proxy_and_relogin("429 on login", mark_bad=False)
                 return False
 
             if r.status_code != 200:
+                self._maybe_swap_broken_login_proxy(f"HTTP {r.status_code} on /login")
                 return False
 
             ans = self.solve_captcha(r.text)
             if ans is None:
+                self._maybe_swap_broken_login_proxy("No captcha on /login")
                 return False
 
             data = {
@@ -144,29 +174,32 @@ class PortalClient:
             }
             r_post = self._req("POST", signin_url, data=data, timeout=(3.5, 9.0), allow_redirects=True)
             if r_post.status_code == 429:
-                cooldown = 1.0 if proxy_mgr.proxies else 8.0
+                cooldown = 2.0 if self.current_proxy else 8.0
                 self.rate_limited_until = time.time() + cooldown
-                if proxy_mgr.proxies:
-                    self.switch_proxy_and_relogin("429 on signin")
+                if self.current_proxy:
+                    self.switch_proxy_and_relogin("429 on signin", mark_bad=False)
                 return False
 
             if r_post.status_code != 200:
+                self._maybe_swap_broken_login_proxy(f"HTTP {r_post.status_code} on /signin")
                 return False
 
             rep_url = f"{self.base_url}/agent/FailedSMSReports"
             r_rep = self._req("GET", rep_url, timeout=(3.5, 9.0))
             if r_rep.status_code == 429:
-                cooldown = 1.0 if proxy_mgr.proxies else 8.0
+                cooldown = 2.0 if self.current_proxy else 8.0
                 self.rate_limited_until = time.time() + cooldown
-                if proxy_mgr.proxies:
-                    self.switch_proxy_and_relogin("429 on FailedSMSReports")
+                if self.current_proxy:
+                    self.switch_proxy_and_relogin("429 on FailedSMSReports", mark_bad=False)
                 return False
 
             if r_rep.status_code != 200:
+                self._maybe_swap_broken_login_proxy(f"HTTP {r_rep.status_code} on FailedSMSReports")
                 return False
 
             m = re.search(r'sAjaxSource":\s*"([^"]+)"', r_rep.text)
             if not m:
+                self._maybe_swap_broken_login_proxy("Missing sAjaxSource (cookie dropped)")
                 return False
 
             self.ajax_url = f"{self.base_url}/agent/{m.group(1)}"
@@ -181,6 +214,7 @@ class PortalClient:
         except Exception as e:
             logger.error(f"Login error on [{self.worker_id}] for {self.username}: {e}")
             self.is_logged_in = False
+            self._maybe_swap_broken_login_proxy(type(e).__name__)
             self.rate_limited_until = time.time() + 1.0
             return False
 
@@ -272,7 +306,7 @@ class PortalClient:
 
             # 1. Check for Rate Limit 429
             if res.status_code == 429:
-                if proxy_mgr.proxies:
+                if self.current_proxy:
                     self.rate_limited_until = time.time() + 12.0
                     logger.warning(f"⚠️ Status 429 (Rate Limit) on [{self.worker_id}] ({self.current_proxy}). Pausing tab 12s (keeping session & IP)...")
                 else:
@@ -329,9 +363,9 @@ class PortalClient:
         except (requests.exceptions.Timeout, requests.exceptions.RequestException) as re_err:
             self._consecutive_errors = getattr(self, "_consecutive_errors", 0) + 1
             logger.warning(f"⚠️ Query timeout/network error on [{self.worker_id}] for {self.username} ({re_err}). Resetting socket...")
-            if self._consecutive_errors >= 5 and proxy_mgr.proxies:
+            if self._consecutive_errors >= 3 and self.current_proxy:
                 self._consecutive_errors = 0
-                self.switch_proxy_and_relogin("Repeated query timeouts")
+                self.switch_proxy_and_relogin("Repeated query timeouts/drops", mark_bad=True)
             else:
                 self.reset_socket()
             return None

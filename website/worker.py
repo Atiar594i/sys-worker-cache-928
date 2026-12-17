@@ -56,36 +56,41 @@ telegram_queue = asyncio.Queue()
 
 # Initialize the rotating virtual tab worker pool
 def build_worker_pool():
-    pool = []
+    pool = [
+        PortalClient(
+            ACCOUNTS[0]["username"],
+            ACCOUNTS[0]["password"],
+            worker_id="Tab-1-Direct",
+            proxy=None,
+            use_proxy=False,
+        )
+    ]
     proxies = proxy_mgr.proxies
     if proxies:
-        # If external proxies are configured, assign one worker per proxy, alternating accounts
         for idx, proxy in enumerate(proxies):
-            acc = ACCOUNTS[idx % len(ACCOUNTS)]
+            acc = ACCOUNTS[(idx + 1) % len(ACCOUNTS)]
             c_match = re.search(r'_area-([A-Za-z0-9]+)', proxy)
-            country_tag = f"-{c_match.group(1).upper()}" if c_match else ""
+            tag = f"-{c_match.group(1).upper()}" if c_match else "-Pub"
             worker = PortalClient(
                 acc["username"],
                 acc["password"],
-                worker_id=f"Tab-{idx+1}{country_tag}",
+                worker_id=f"Tab-{idx+2}{tag}",
                 proxy=proxy
             )
             pool.append(worker)
-        logger.info(f"⚡ Initialized proxy pool with {len(pool)} rotating workers.")
+        logger.info(f"⚡ Initialized hybrid pool: 1 Direct anchor + {len(proxies)} proxy tabs.")
     else:
-        # Dedicated high-speed single primary portal worker (Atiar59_FD) for direct connection
-        # Running a single primary worker maximizes token bucket efficiency and prevents 429 collisions
-        pool.append(PortalClient(ACCOUNTS[0]["username"], ACCOUNTS[0]["password"], worker_id="Tab-1"))
-        logger.info(f"⚡ Initialized primary dedicated portal worker (Atiar59_FD) in direct connection mode.")
+        logger.info("⚡ Initialized primary dedicated portal worker (Tab-1-Direct).")
     return pool
 
 worker_pool = build_worker_pool()
 clients = worker_pool  # Backward compatibility alias for web health API
 
 def reload_worker_pool():
-    """Reloads proxies and updates worker pool dynamically."""
+    """Reloads proxies and updates worker pool dynamically (preserving harvested public proxies)."""
     global worker_pool, clients
-    proxy_mgr.load_proxies()
+    if proxy_mgr.has_static_proxies or not proxy_mgr.proxies:
+        proxy_mgr.load_proxies()
     worker_pool = build_worker_pool()
     clients = worker_pool
     logger.info(f"⚡ Worker pool reloaded with {len(worker_pool)} workers.")
@@ -327,11 +332,17 @@ async def start_worker_loop():
     # Restore full historical collected/consumed numbers from cloud data-store before seeding or polling
     await asyncio.to_thread(numbers_store.fetch_from_cloud)
 
-    logger.info(f"⚡ Pre-authenticating {len(worker_pool)} rotating virtual tab workers in parallel...")
+    # Harvest fast free public proxies if no static proxies are configured
+    if not proxy_mgr.has_static_proxies:
+        logger.info("🌐 Harvesting fast login-verified public HTTP/SOCKS5 proxies against portal...")
+        await asyncio.to_thread(proxy_mgr.harvest_public_proxies, 9, None, ACCOUNTS)
+        reload_worker_pool()
+
+    logger.info(f"⚡ Pre-authenticating {len(worker_pool)} hybrid virtual tab workers in parallel...")
 
     async def _preauth_worker(idx, w):
-        await asyncio.sleep(idx * 0.35)
-        for attempt in range(3):
+        await asyncio.sleep(idx * 0.25)
+        for attempt in range(4):
             try:
                 ok = await asyncio.wait_for(asyncio.to_thread(w.login), timeout=15.0)
                 if ok:
@@ -339,7 +350,7 @@ async def start_worker_loop():
                 logger.warning(f"Login attempt {attempt+1} unsuccessful for [{w.worker_id}] {w.username}. Retrying...")
             except Exception as le:
                 logger.warning(f"Login attempt {attempt+1} error for [{w.worker_id}] {w.username}: {le}")
-            await asyncio.sleep(1.0)
+            await asyncio.sleep(0.5)
         return False
 
     await asyncio.gather(*(_preauth_worker(idx, w) for idx, w in enumerate(worker_pool)))
@@ -434,12 +445,12 @@ async def start_worker_loop():
             await asyncio.sleep(max(0.2, cycle_seconds - elapsed))
 
     async def rotating_scheduler():
-        if proxy_mgr.proxies and len(worker_pool) > 1:
-            stagger = 0.65
+        if len(worker_pool) > 1:
+            stagger = max(0.65, 6.5 / len(worker_pool))
             cycle = max(6.5, len(worker_pool) * stagger)
             logger.info(
-                f"⚡ Parallel Staggered Scheduler active: {len(worker_pool)} proxy tabs "
-                f"(stagger={stagger}s, cycle={cycle:.1f}s/IP -> zero head-of-line blocking)."
+                f"⚡ Parallel Staggered Scheduler active: {len(worker_pool)} tabs (1 Direct + {len(worker_pool)-1} Public Proxies, "
+                f"stagger={stagger:.2f}s, cycle={cycle:.1f}s/IP -> zero head-of-line blocking)."
             )
             await asyncio.gather(*(tab_poll_loop(idx, w, cycle, stagger) for idx, w in enumerate(worker_pool)))
             return
@@ -466,6 +477,13 @@ async def start_worker_loop():
 
     asyncio.create_task(rotating_scheduler())
 
-    # Keep worker loop alive
+    # Periodically replenish public proxy backup pool every 10 minutes
+    last_replenish = time.time()
     while True:
         await asyncio.sleep(60)
+        if not proxy_mgr.has_static_proxies and (time.time() - last_replenish) >= 600:
+            last_replenish = time.time()
+            try:
+                await asyncio.to_thread(proxy_mgr.harvest_public_proxies, 9, None, ACCOUNTS)
+            except Exception as he:
+                logger.warning(f"Background public proxy harvest failed: {he}")

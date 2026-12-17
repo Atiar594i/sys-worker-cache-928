@@ -1,11 +1,3 @@
-# Dedicated 10-Country High-Speed Rotating Proxies (BestProxy)
-http://bp-Atiar59w_area-US:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-GB:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-DE:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-CA:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-NL:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-FR:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-ES:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-IT:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-PL:A59427509@proxy.bestproxy.com:2312
-http://bp-Atiar59w_area-SE:A59427509@proxy.bestproxy.com:2312
+# Paid proxies removed to eliminate proxy bandwidth costs.
+# The worker automatically harvests and benchmarks fast (<2s) public HTTP/SOCKS5 proxies
+# paired with a Direct anchor tab. Add optional static proxies below if ever needed.
