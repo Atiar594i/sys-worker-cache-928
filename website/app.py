@@ -15,7 +15,7 @@ if _parent_dir not in sys.path:
 import time
 import logging
 import asyncio
-from aiohttp import web
+from aiohttp import web, ClientSession, ClientTimeout
 
 from website.worker import (
     recent_otps_buffer,
@@ -177,6 +177,23 @@ async def init_web_app():
     app.router.add_get("/logs", handle_logs)
     return app
 
+async def keep_alive_loop():
+    """Periodically pings the public health URL so Render free tier does not sleep after 15m idle."""
+    base_url = (os.environ.get("KEEP_ALIVE_URL") or os.environ.get("RENDER_EXTERNAL_URL") or "").strip().rstrip("/")
+    if not base_url:
+        return
+    health_url = f"{base_url}/health"
+    logger.info(f"🫀 Render Keep-Alive enabled: pinging {health_url} every 8m")
+    timeout = ClientTimeout(total=15)
+    while True:
+        await asyncio.sleep(480)
+        try:
+            async with ClientSession(timeout=timeout) as session:
+                async with session.get(health_url) as resp:
+                    await resp.read()
+        except Exception as e:
+            logger.debug(f"Keep-alive ping warning: {e}")
+
 async def main():
     port = int(os.environ.get("PORT", 8080))
     app = await init_web_app()
@@ -192,6 +209,7 @@ async def main():
     logger.info("   - Auto-Refresh (1s) & 0ms SSE streaming ready")
     logger.info("=" * 65)
 
+    asyncio.create_task(keep_alive_loop())
     # Launch background round-robin scraper
     await start_worker_loop()
 
