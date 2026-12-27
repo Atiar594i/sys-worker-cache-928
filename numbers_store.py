@@ -25,7 +25,9 @@ STORE_FILE = os.path.join(ROOT_DIR, "consumed_store.json")
 CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
 
 _lock = threading.Lock()
+_cloud_sync_lock = threading.Lock()
 _last_mtime = 0.0
+SUPER_ADMIN_ID = 5597944494
 
 _consumed_set = set()
 _collected_set = set()
@@ -173,8 +175,53 @@ def fetch_from_cloud():
         logger.warning(f"Exception fetching cloud store: {e}")
     return False
 
+def get_snapshot():
+    """Returns (consumed_list, collected_list) synced with disk without dropping numbers."""
+    reload_from_disk()
+    with _lock:
+        consumed_list = sorted(list(_consumed_set))
+        collected_list = sorted(list(_collected_set - _consumed_set))
+    return consumed_list, collected_list
+
+def _read_config_metadata():
+    """Reads admins, admins_loaded, accounts, and seen_hashes safely from config.json."""
+    if not os.path.exists(CONFIG_FILE):
+        return {}
+    try:
+        with open(CONFIG_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+        return data if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+def _merge_admins(cfg_data, cloud_data):
+    """Computes authoritative admin list: honors config.json once admins_loaded is True, else unions cloud + config."""
+    admins = []
+    seen = set()
+
+    def _add(val):
+        try:
+            aid = int(val)
+            if aid not in seen:
+                seen.add(aid)
+                admins.append(aid)
+        except Exception:
+            pass
+
+    if cfg_data.get("admins_loaded") and isinstance(cfg_data.get("admins"), list):
+        for a in cfg_data.get("admins", []):
+            _add(a)
+    else:
+        for a in (cloud_data.get("admins", []) if isinstance(cloud_data, dict) else []):
+            _add(a)
+        for a in (cfg_data.get("admins", []) if isinstance(cfg_data, dict) else []):
+            _add(a)
+
+    _add(SUPER_ADMIN_ID)
+    return admins
+
 def trigger_cloud_sync():
-    """Triggers background sync to GitHub data-store branch."""
+    """Triggers background sync to GitHub data-store branch without overwriting admins or accounts."""
     token = _get_github_token()
     if not token:
         return
@@ -183,65 +230,82 @@ def trigger_cloud_sync():
 
     def _sync_worker():
         global _cloud_loaded
-        try:
+        with _cloud_sync_lock:
             url = f"https://api.github.com/repos/{repo}/contents/consumed_store.json?ref=data-store"
             headers = {
                 "Authorization": f"token {token}",
                 "Accept": "application/vnd.github.v3+json"
             }
-            res = requests.get(url, headers=headers, timeout=10)
-            sha = None
-            if res.status_code == 200:
-                res_json = res.json()
-                sha = res_json.get("sha")
-                if not _cloud_loaded:
-                    try:
-                        content_str = base64.b64decode(res_json.get("content", "")).decode("utf-8")
-                        cloud_data = json.loads(content_str)
-                        with _lock:
-                            for n in cloud_data.get("consumed_numbers", []):
-                                cn = _clean_number(n)
-                                if cn:
-                                    _consumed_set.add(cn)
-                            for n in cloud_data.get("collected_numbers", []):
-                                cn = _clean_number(n)
-                                if cn and cn not in _consumed_set:
-                                    _collected_set.add(cn)
-                            _collected_set.difference_update(_consumed_set)
-                        _cloud_loaded = True
-                    except Exception:
-                        pass
+            for attempt in range(2):
+                try:
+                    res = requests.get(url, headers=headers, timeout=10)
+                    sha = None
+                    cloud_data = {}
+                    if res.status_code == 200:
+                        res_json = res.json()
+                        sha = res_json.get("sha")
+                        try:
+                            content_str = base64.b64decode(res_json.get("content", "")).decode("utf-8")
+                            cloud_data = json.loads(content_str)
+                            with _lock:
+                                for n in cloud_data.get("consumed_numbers", []):
+                                    cn = _clean_number(n)
+                                    if cn:
+                                        _consumed_set.add(cn)
+                                for n in cloud_data.get("collected_numbers", []):
+                                    cn = _clean_number(n)
+                                    if cn and cn not in _consumed_set:
+                                        _collected_set.add(cn)
+                                _collected_set.difference_update(_consumed_set)
+                            _cloud_loaded = True
+                        except Exception:
+                            cloud_data = {}
 
-            with _lock:
-                consumed_list = sorted(list(_consumed_set))
-                collected_list = sorted(list(_collected_set - _consumed_set))
+                    with _lock:
+                        consumed_list = sorted(list(_consumed_set))
+                        collected_list = sorted(list(_collected_set - _consumed_set))
 
-            store_data = {
-                "consumed_numbers": consumed_list,
-                "collected_numbers": collected_list,
-                "last_updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            }
-            raw_bytes = json.dumps(store_data, indent=2).encode("utf-8")
-            content_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                    cfg_data = _read_config_metadata()
+                    admins_list = _merge_admins(cfg_data, cloud_data)
+                    accounts_list = cfg_data.get("accounts") or cloud_data.get("accounts") or []
+                    seen_hashes_list = (cloud_data.get("seen_hashes") or cfg_data.get("seen_hashes") or [])[-1000:]
 
-            payload = {
-                "message": "Sync cloud store (data-store branch)",
-                "content": content_b64,
-                "branch": "data-store"
-            }
-            if sha:
-                payload["sha"] = sha
+                    store_data = {
+                        "admins": admins_list,
+                        "accounts": accounts_list,
+                        "consumed_numbers": consumed_list,
+                        "collected_numbers": collected_list,
+                        "seen_hashes": seen_hashes_list,
+                        "last_updated": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+                    }
+                    raw_bytes = json.dumps(store_data, indent=2).encode("utf-8")
+                    content_b64 = base64.b64encode(raw_bytes).decode("ascii")
 
-            put_res = requests.put(
-                f"https://api.github.com/repos/{repo}/contents/consumed_store.json",
-                headers=headers,
-                json=payload,
-                timeout=10
-            )
-            if put_res.status_code in [200, 201]:
-                logger.info(f"✅ Cloud store synced: {len(collected_list)} collected, {len(consumed_list)} consumed.")
-        except Exception as e:
-            logger.warning(f"Exception during cloud store sync: {e}")
+                    payload = {
+                        "message": "Sync cloud store (data-store branch)",
+                        "content": content_b64,
+                        "branch": "data-store"
+                    }
+                    if sha:
+                        payload["sha"] = sha
+
+                    put_res = requests.put(
+                        f"https://api.github.com/repos/{repo}/contents/consumed_store.json",
+                        headers=headers,
+                        json=payload,
+                        timeout=10
+                    )
+                    if put_res.status_code in [200, 201]:
+                        logger.info(f"✅ Cloud store synced: {len(collected_list)} collected, {len(consumed_list)} consumed, {len(admins_list)} admins.")
+                        break
+                    if put_res.status_code == 409 and attempt == 0:
+                        time.sleep(0.4)
+                        continue
+                    logger.warning(f"Cloud store sync returned status {put_res.status_code}")
+                    break
+                except Exception as e:
+                    logger.warning(f"Exception during cloud store sync: {e}")
+                    break
 
     threading.Thread(target=_sync_worker, daemon=True).start()
 

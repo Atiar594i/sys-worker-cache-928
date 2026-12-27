@@ -8,6 +8,7 @@
 
 from concurrent.futures import ThreadPoolExecutor
 import os
+import gc
 import random
 import re
 import threading
@@ -204,29 +205,29 @@ class ProxyManager:
                                 if px not in candidates:
                                     candidates.append(px)
                                     cnt += 1
-                                    if cnt >= 100:
+                                    if cnt >= 45:
                                         break
                 except Exception as fe:
                     logger.debug(f"Public proxy feed error ({url}): {fe}")
 
             random.shuffle(candidates)
-            candidates = candidates[:450]
+            candidates = candidates[:200]
             if not candidates:
                 logger.warning("Could not fetch public proxy lists; running Direct mode.")
                 return self.proxies
 
             stage1_ok = []
-            with ThreadPoolExecutor(max_workers=80) as ex:
+            with ThreadPoolExecutor(max_workers=30) as ex:
                 for res in ex.map(lambda px: self._probe_public_proxy_stage1(px, portal_base), candidates):
                     if res and res[0] <= 2.6:
                         stage1_ok.append(res)
 
             stage1_ok.sort(key=lambda x: x[0])
-            top_stage1 = [px for _, px in stage1_ok[:75]]
+            top_stage1 = [px for _, px in stage1_ok[:50]]
             accts = test_accounts or getattr(self, "_last_test_accounts", None) or [None]
 
             verified = []
-            with ThreadPoolExecutor(max_workers=35) as ex:
+            with ThreadPoolExecutor(max_workers=15) as ex:
                 futs = [
                     ex.submit(self._probe_public_proxy_stage2, px, portal_base, accts[i % len(accts)])
                     for i, px in enumerate(top_stage1)
@@ -239,14 +240,17 @@ class ProxyManager:
             verified.sort(key=lambda x: x[0])
             fast_list = [px for _, px in verified]
 
+            now_prune = time.time()
             with self._lock:
+                self.bad_proxies = {k: v for k, v in self.bad_proxies.items() if v > now_prune}
+                self.proxy_cooldowns = {k: v for k, v in self.proxy_cooldowns.items() if v > now_prune}
                 if fast_list:
                     if not self.proxies:
                         self.proxies = fast_list[:target_count]
-                        self.public_backup_pool = fast_list[target_count:45]
+                        self.public_backup_pool = fast_list[target_count:30]
                     else:
                         active_set = set(self.proxies)
-                        self.public_backup_pool = [p for p in fast_list if p not in active_set][:35]
+                        self.public_backup_pool = [p for p in fast_list if p not in active_set][:25]
                     logger.info(
                         f"🌐 Harvested {len(fast_list)} login-verified public proxies "
                         f"(active={len(self.proxies)}, backups={len(self.public_backup_pool)}, top_login={verified[0][0]:.2f}s)."
@@ -257,6 +261,7 @@ class ProxyManager:
         finally:
             with self._lock:
                 self._harvest_running = False
+            gc.collect()
 
     def mark_bad_proxy(self, proxy, ban_seconds=1800.0):
         """Permanently removes a broken/slow proxy from active rotation for ban_seconds."""

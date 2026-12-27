@@ -318,9 +318,9 @@ async def check_account_records(client, keyword="Telegram", display_length=DISPL
             )
             telegram_queue.put_nowait({"text": tg_msg, "number": clean_num})
 
-    # Memory bounding: Keep seen_hashes bounded (only evict entries older than 48 hours if size > 50,000)
-    if len(seen_hashes) > 50000:
-        cutoff = time.time() - (48 * 3600)
+    # Memory bounding: Keep seen_hashes bounded (only evict entries older than 24 hours if size > 10,000)
+    if len(seen_hashes) > 10000:
+        cutoff = time.time() - 86400
         for k in list(seen_hashes.keys()):
             if seen_hashes[k] < cutoff:
                 del seen_hashes[k]
@@ -477,13 +477,14 @@ async def start_worker_loop():
 
     asyncio.create_task(rotating_scheduler())
 
-    # Periodically replenish public proxy backup pool every 10 minutes
+    # Periodically replenish public proxy backup pool only when needed (every 10 minutes)
     last_replenish = time.time()
     while True:
         await asyncio.sleep(60)
         if not proxy_mgr.has_static_proxies and (time.time() - last_replenish) >= 600:
             last_replenish = time.time()
-            try:
-                await asyncio.to_thread(proxy_mgr.harvest_public_proxies, 9, None, ACCOUNTS)
-            except Exception as he:
-                logger.warning(f"Background public proxy harvest failed: {he}")
+            if len(proxy_mgr.proxies) < 4 or len(proxy_mgr.public_backup_pool) < 4:
+                try:
+                    await asyncio.to_thread(proxy_mgr.harvest_public_proxies, 9, None, ACCOUNTS)
+                except Exception as he:
+                    logger.warning(f"Background public proxy harvest failed: {he}")

@@ -47,6 +47,11 @@ class PortalClient:
 
     def _init_session(self):
         """Initializes or resets the HTTP session with current proxy and randomized User-Agent."""
+        if getattr(self, "session", None):
+            try:
+                self.session.close()
+            except Exception:
+                pass
         self.session = proxy_mgr.create_session(current_proxy=self.current_proxy)
 
     def reset_socket(self):

@@ -253,6 +253,7 @@ def fetch_cloud_store():
                 if h not in config["seen_hashes"]:
                     config["seen_hashes"].append(h)
 
+            config["admins_loaded"] = True
             logger.info(f"Loaded persistent cloud store: {len(config['admins'])} admins, {len(config['accounts'])} accounts, {len(config['consumed_numbers'])} consumed, {len(config['collected_numbers'])} collected, {len(seen_set)} seen keys.")
             save_config(config)
     except Exception as e:
@@ -264,56 +265,118 @@ def sync_cloud_store():
     if not token or not repo:
         return
     with sync_lock:
-        try:
-            url = f"https://api.github.com/repos/{repo}/contents/consumed_store.json?ref=data-store"
-            headers = {
-                "Authorization": f"token {token}",
-                "Accept": "application/vnd.github.v3+json"
-            }
-            consumed_list = list(set(re.sub(r'[^0-9]', '', str(n)) for n in config.get("consumed_numbers", []) if str(n).strip()))
-            consumed_set = set(consumed_list)
-            collected_list = [
-                re.sub(r'[^0-9]', '', str(n))
-                for n in config.get("collected_numbers", [])
-                if re.sub(r'[^0-9]', '', str(n)) not in consumed_set
-            ]
+        url = f"https://api.github.com/repos/{repo}/contents/consumed_store.json?ref=data-store"
+        headers = {
+            "Authorization": f"token {token}",
+            "Accept": "application/vnd.github.v3+json"
+        }
+        for attempt in range(2):
+            try:
+                res = requests.get(url, headers=headers, timeout=10)
+                sha = None
+                cloud_data = {}
+                if res.status_code == 200:
+                    res_json = res.json()
+                    sha = res_json.get("sha")
+                    try:
+                        content_str = base64.b64decode(res_json.get("content", "")).decode("utf-8")
+                        cloud_data = json.loads(content_str)
+                    except Exception:
+                        cloud_data = {}
 
-            store_data = {
-                "admins": [int(a) for a in config.get("admins", [SUPER_ADMIN_ID])],
-                "accounts": config.get("accounts", []),
-                "consumed_numbers": consumed_list,
-                "collected_numbers": collected_list,
-                "seen_hashes": list(config.get("seen_hashes", []))[-1000:],
-                "last_updated": datetime.now(timezone.utc).isoformat()
-            }
-            raw_bytes = json.dumps(store_data, indent=2).encode("utf-8")
-            content_b64 = base64.b64encode(raw_bytes).decode("ascii")
+                store_consumed, store_collected = numbers_store.get_snapshot()
+                consumed_set = set(store_consumed)
+                for n in config.get("consumed_numbers", []):
+                    clean = re.sub(r'[^0-9]', '', str(n))
+                    if clean:
+                        consumed_set.add(clean)
+                for n in cloud_data.get("consumed_numbers", []):
+                    clean = re.sub(r'[^0-9]', '', str(n))
+                    if clean:
+                        consumed_set.add(clean)
 
-            res = requests.get(url, headers=headers, timeout=10)
-            payload = {
-                "message": "Sync cloud store (data-store branch)",
-                "content": content_b64,
-                "branch": "data-store"
-            }
-            if res.status_code == 200:
-                payload["sha"] = res.json().get("sha")
+                collected_set = set(store_collected)
+                for n in config.get("collected_numbers", []):
+                    clean = re.sub(r'[^0-9]', '', str(n))
+                    if clean:
+                        collected_set.add(clean)
+                for n in cloud_data.get("collected_numbers", []):
+                    clean = re.sub(r'[^0-9]', '', str(n))
+                    if clean:
+                        collected_set.add(clean)
+                collected_set -= consumed_set
 
-            put_res = requests.put(f"https://api.github.com/repos/{repo}/contents/consumed_store.json", headers=headers, json=payload, timeout=10)
-            if put_res.status_code in [200, 201]:
-                logger.info("Successfully synced store to data-store branch.")
-            else:
-                logger.warning(f"Failed to sync data-store branch: {put_res.status_code}")
-        except Exception as e:
-            logger.error(f"Exception during cloud store sync: {e}")
+                admins_list = []
+                seen_admins = set()
+                for a in config.get("admins", [SUPER_ADMIN_ID]) + [SUPER_ADMIN_ID]:
+                    try:
+                        aid = int(a)
+                        if aid not in seen_admins:
+                            seen_admins.add(aid)
+                            admins_list.append(aid)
+                    except Exception:
+                        pass
+
+                store_data = {
+                    "admins": admins_list,
+                    "accounts": config.get("accounts", []) or cloud_data.get("accounts", []),
+                    "consumed_numbers": sorted(list(consumed_set)),
+                    "collected_numbers": sorted(list(collected_set)),
+                    "seen_hashes": (list(config.get("seen_hashes", [])) or cloud_data.get("seen_hashes", []))[-1000:],
+                    "last_updated": datetime.now(timezone.utc).isoformat()
+                }
+                raw_bytes = json.dumps(store_data, indent=2).encode("utf-8")
+                content_b64 = base64.b64encode(raw_bytes).decode("ascii")
+
+                payload = {
+                    "message": "Sync cloud store (data-store branch)",
+                    "content": content_b64,
+                    "branch": "data-store"
+                }
+                if sha:
+                    payload["sha"] = sha
+
+                put_res = requests.put(f"https://api.github.com/repos/{repo}/contents/consumed_store.json", headers=headers, json=payload, timeout=10)
+                if put_res.status_code in [200, 201]:
+                    logger.info(f"Successfully synced store to data-store branch ({len(admins_list)} admins, {len(collected_set)} collected).")
+                    break
+                elif put_res.status_code == 409 and attempt == 0:
+                    time.sleep(0.4)
+                    continue
+                else:
+                    logger.warning(f"Failed to sync data-store branch: {put_res.status_code}")
+                    break
+            except Exception as e:
+                logger.error(f"Exception during cloud store sync: {e}")
+                break
 
 def save_config(config):
     try:
         if len(config["seen_hashes"]) > 5000:
             config["seen_hashes"] = config["seen_hashes"][-5000:]
-        if len(config.get("collected_numbers", [])) > 5000:
-            config["collected_numbers"] = config["collected_numbers"][-5000:]
-        with open(CONFIG_FILE, "w", encoding="utf-8") as f:
+        # Merge latest numbers_store snapshot so bot.py never overwrites newly collected numbers
+        try:
+            store_consumed, store_collected = numbers_store.get_snapshot()
+            consumed_set = set(store_consumed)
+            for n in config.get("consumed_numbers", []):
+                clean = re.sub(r'[^0-9]', '', str(n))
+                if clean:
+                    consumed_set.add(clean)
+            collected_set = set(store_collected)
+            for n in config.get("collected_numbers", []):
+                clean = re.sub(r'[^0-9]', '', str(n))
+                if clean:
+                    collected_set.add(clean)
+            collected_set -= consumed_set
+            config["consumed_numbers"] = sorted(list(consumed_set))
+            config["collected_numbers"] = sorted(list(collected_set))
+        except Exception:
+            pass
+        config["admins_loaded"] = True
+        tmp_cfg = f"{CONFIG_FILE}.bot.tmp"
+        with open(tmp_cfg, "w", encoding="utf-8") as f:
             json.dump(config, f, indent=2, ensure_ascii=False)
+        os.replace(tmp_cfg, CONFIG_FILE)
     except Exception as e:
         logger.error(f"Error saving config.json: {e}")
 
