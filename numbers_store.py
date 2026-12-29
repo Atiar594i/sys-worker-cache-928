@@ -13,6 +13,7 @@ import os
 import re
 import json
 import time
+import atexit
 import base64
 import logging
 import threading
@@ -25,8 +26,12 @@ STORE_FILE = os.path.join(ROOT_DIR, "consumed_store.json")
 CONFIG_FILE = os.path.join(ROOT_DIR, "config.json")
 
 _lock = threading.Lock()
+_disk_io_lock = threading.Lock()
 _cloud_sync_lock = threading.Lock()
 _last_mtime = 0.0
+_last_stat_check = 0.0
+_disk_dirty_event = threading.Event()
+_disk_writer_started = False
 SUPER_ADMIN_ID = 5597944494
 
 _consumed_set = set()
@@ -38,12 +43,21 @@ _cloud_loaded = False
 def _clean_number(num_str):
     if not num_str:
         return ""
-    return re.sub(r'[^0-9]', '', str(num_str)).strip()
+    s = str(num_str).strip()
+    if s.isdigit():
+        return s
+    return re.sub(r'[^0-9]', '', s).strip()
 
 def reload_from_disk(force=False):
     """Reloads consumed and collected numbers from disk (checking both STORE_FILE and CONFIG_FILE)."""
-    global _last_mtime, _consumed_set, _collected_set
-    with _lock:
+    global _last_mtime, _last_stat_check, _consumed_set, _collected_set
+    now = time.time()
+    if not force and _consumed_set and (now - _last_stat_check) < 2.0:
+        return
+    with _disk_io_lock:
+        if not force and _consumed_set and (time.time() - _last_stat_check) < 2.0:
+            return
+        _last_stat_check = time.time()
         files_to_check = [f for f in (STORE_FILE, CONFIG_FILE) if os.path.exists(f)]
         if not files_to_check:
             return
@@ -74,20 +88,22 @@ def reload_from_disk(force=False):
             # Invariant: collected numbers CANNOT contain any consumed number
             new_collected = new_collected - new_consumed
 
-            _consumed_set = new_consumed
-            _collected_set = new_collected
+            with _lock:
+                _consumed_set = new_consumed
+                _collected_set = new_collected
             _last_mtime = max_mtime
             logger.debug(f"NumbersStore reloaded: {len(_collected_set)} collected, {len(_consumed_set)} consumed.")
         except Exception as e:
             logger.warning(f"Error reading numbers store: {e}")
 
 def _save_to_disk():
-    """Atomically saves the in-memory sets to consumed_store.json and config.json."""
-    global _last_mtime
+    """Atomically saves the in-memory sets to consumed_store.json and config.json without blocking _lock."""
+    global _last_mtime, _last_stat_check
     with _lock:
         consumed_list = sorted(list(_consumed_set))
         collected_list = sorted(list(_collected_set - _consumed_set))
 
+    with _disk_io_lock:
         # 1. Update consumed_store.json
         try:
             store_data = {}
@@ -103,9 +119,8 @@ def _save_to_disk():
 
             tmp_store = f"{STORE_FILE}.tmp"
             with open(tmp_store, "w", encoding="utf-8") as f:
-                json.dump(store_data, f, indent=2, ensure_ascii=False)
+                json.dump(store_data, f, separators=(",", ":"), ensure_ascii=False)
             os.replace(tmp_store, STORE_FILE)
-            _last_mtime = os.path.getmtime(STORE_FILE)
         except Exception as se:
             logger.warning(f"Error saving {STORE_FILE}: {se}")
 
@@ -123,10 +138,47 @@ def _save_to_disk():
 
             tmp_cfg = f"{CONFIG_FILE}.tmp"
             with open(tmp_cfg, "w", encoding="utf-8") as f:
-                json.dump(cfg_data, f, indent=2, ensure_ascii=False)
+                json.dump(cfg_data, f, separators=(",", ":"), ensure_ascii=False)
             os.replace(tmp_cfg, CONFIG_FILE)
         except Exception as ce:
             logger.warning(f"Error saving {CONFIG_FILE}: {ce}")
+
+        # Record mtime AFTER both writes so we don't needlessly re-parse our own write
+        files_existing = [f for f in (STORE_FILE, CONFIG_FILE) if os.path.exists(f)]
+        if files_existing:
+            _last_mtime = max(os.path.getmtime(f) for f in files_existing)
+        _last_stat_check = time.time()
+
+def _disk_writer_loop():
+    """Coalesces rapid collect_number writes off the asyncio event loop thread."""
+    while True:
+        _disk_dirty_event.wait()
+        time.sleep(0.6)
+        _disk_dirty_event.clear()
+        try:
+            _save_to_disk()
+        except Exception as e:
+            logger.warning(f"Background disk writer error: {e}")
+
+def _ensure_disk_writer():
+    global _disk_writer_started
+    if not _disk_writer_started:
+        _disk_writer_started = True
+        threading.Thread(target=_disk_writer_loop, daemon=True).start()
+
+def _schedule_disk_save():
+    _ensure_disk_writer()
+    _disk_dirty_event.set()
+
+def _flush_on_exit():
+    if _disk_dirty_event.is_set():
+        _disk_dirty_event.clear()
+        try:
+            _save_to_disk()
+        except Exception:
+            pass
+
+atexit.register(_flush_on_exit)
 
 def _get_github_token():
     token = os.environ.get("GITHUB_TOKEN", "")
@@ -332,12 +384,13 @@ def collect_number(raw_num, otp=None):
         logger.debug(f"Number +{clean} already in active collection.")
         return False
 
-    # Rule 3: Add to collected numbers
+    # Rule 3: Add to collected numbers and flush off the event loop
     with _lock:
         _collected_set.add(clean)
+        active_total = len(_collected_set)
 
-    _save_to_disk()
-    logger.info(f"📥 [Bot Collection] Collected new number: +{clean} (Active Total: {len(_collected_set)})")
+    _schedule_disk_save()
+    logger.info(f"📥 [Bot Collection] Collected new number: +{clean} (Active Total: {active_total})")
 
     # Cloud sync debounced (at most once every 10s)
     global _last_cloud_sync_time
